@@ -6,6 +6,10 @@ import depthai as dai
 import numpy as np
 import time
 import copy
+from dataclasses import dataclass
+
+def center_point(tracklet):
+    return (tracklet.roi.x + tracklet.roi.width/2, tracklet.roi.y + tracklet.roi.height/2)
 
 class UnitMap:
     def __init__(self):
@@ -14,51 +18,67 @@ class UnitMap:
     def draw_map(self):
         if not self.unit_dict:
             return
-        
-        padding = 20
-        min_x = min(unit.x for unit in self.unit_dict.values())
-        min_y = min(unit.y for unit in self.unit_dict.values())
-        max_x = max(unit.x + unit.width_px for unit in self.unit_dict.values())
-        max_y = max(unit.y + unit.height_px for unit in self.unit_dict.values())
-        width = int(max_x - min_x + 2 * padding)
-        height = int(max_y - min_y + 2 * padding)
+
+        cell_size = 60
+        padding = 40
+
+        # Grid-Grenzen bestimmen
+        min_grid_x = min(grid_pos[0] for grid_pos in self.unit_dict.keys())
+        min_grid_y = min(grid_pos[1] for grid_pos in self.unit_dict.keys())
+        max_grid_x = max(grid_pos[0] for grid_pos in self.unit_dict.keys())
+        max_grid_y = max(grid_pos[1] for grid_pos in self.unit_dict.keys())
+
+        grid_width = max_grid_x - min_grid_x + 1
+        grid_height = max_grid_y - min_grid_y + 1
+
+        width = grid_width * cell_size + 2 * padding
+        height = grid_height * cell_size + 2 * padding
+
         drawn_map = np.zeros((height, width, 3), dtype=np.uint8)
 
-        for id, unit in self.unit_dict.items():
-            color = (id * 50 % 256, id * 80 % 256, id * 110 % 256)
-            top_left = (
-                int(unit.x - min_x + padding),
-                int(unit.y - min_y + padding),
+        for (grid_x, grid_y), unit in self.unit_dict.items():
+
+            # Position relativ zum kleinsten Grid-Wert
+            draw_x = (grid_x - min_grid_x) * cell_size + padding
+            draw_y = (grid_y - min_grid_y) * cell_size + padding
+
+            top_left = (draw_x, draw_y)
+            bottom_right = (draw_x + cell_size, draw_y + cell_size)
+
+            color = (
+                unit.id * 50 % 256,
+                unit.id * 80 % 256,
+                unit.id * 110 % 256,
             )
-            bottom_right = (
-                int(unit.x + unit.width_px - min_x + padding),
-                int(unit.y + unit.height_px - min_y + padding),
-            )
+
             cv2.rectangle(drawn_map, top_left, bottom_right, color, 2)
+
             cv2.putText(
                 drawn_map,
-                f"ID: {id}",
-                (top_left[0] + 5, top_left[1] + 20),
+                f"ID: {unit.id}",
+                (draw_x + 5, draw_y + 18),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                0.45,
                 color,
                 1,
             )
+
             cv2.putText(
                 drawn_map,
-                f"w: {unit.width_m:.2f}mm",
-                (top_left[0] + 5, top_left[1] + 40),
+                f"W: {unit.width_m:.1f}mm",
+                (draw_x + 5, draw_y + 34),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                0.4,
                 color,
                 1,
             )
+
             cv2.putText(
                 drawn_map,
-                f"h: {unit.height_m:.2f}mm",
-                (top_left[0] + 5, top_left[1] + 60),
+                f"H: {unit.height_m:.1f}mm",
+                (draw_x + 5, draw_y + 50),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
+                0.4,
                 color,
                 1,
             )
@@ -66,18 +86,24 @@ class UnitMap:
         cv2.imshow("Unit Map", drawn_map)
         # cv2.waitKey(0)
 
-    def add_unit(self, id, unit):
-        for existing_id, existing_unit in list(self.unit_dict.items()):#dict itsself should not be changed in lenght while iterating
-            if unit.compute_iou(existing_unit) >= 0.5:
-                print("deleting because: ", unit.compute_iou(existing_unit))
-                del self.unit_dict[existing_id]                
+    def add_unit(self, grid_pos, unit):
+        # for existing_grid_pos, existing_unit in list(self.unit_dict.items()):#dict itsself should not be changed in lenght while iterating
+        #     if unit.compute_iou(existing_unit) >= 0.5:
+        #         print("deleting because: ", unit.compute_iou(existing_unit))
+        #         del self.unit_dict[existing_grid_pos]                
 
-        self.unit_dict[id] = unit
+        self.unit_dict[grid_pos] = unit
 
     def add_units_from_tracking(self, trackletsData, frame, npDepth):
+        first_tracklet = None
+        avg_width = np.mean([tracklet.roi.width for tracklet in trackletsData])
+        avg_height = np.mean([tracklet.roi.height for tracklet in trackletsData])
+
         for tracklet in trackletsData:
+        
             if (tracklet.status == dai.Tracklet.TrackingStatus.REMOVED or tracklet.status == dai.Tracklet.TrackingStatus.LOST):
                 continue
+            
             bbox = frameNorm(
                 frame,
                 (tracklet.roi.x, tracklet.roi.y, tracklet.roi.x + tracklet.roi.width, tracklet.roi.y + tracklet.roi.height),
@@ -86,45 +112,100 @@ class UnitMap:
             height_px = bbox[3] - bbox[1]
             width_m = compute_length((bbox[0], bbox[3]), (bbox[2], bbox[3]), npDepth, intrinsic_parameters)
             height_m = compute_length((bbox[0], bbox[3]), (bbox[0], bbox[1]), npDepth, intrinsic_parameters)
-            current_unit_map.add_unit(tracklet.id, ScaffoldUnit(bbox[0], bbox[1], width_px, height_px, width_m, height_m))
-            
+            if(first_tracklet is None):
+                self.add_unit((0, 0), ScaffoldUnit(tracklet.id, bbox[0], bbox[1], width_px, height_px, width_m, height_m))
+                first_tracklet = tracklet
+            else:
+                center_distance = [
+                    center_point(first_tracklet)[0] - center_point(tracklet)[0],
+                    center_point(first_tracklet)[1] - center_point(tracklet)[1]
+                ]
+                border_distance = [
+                    center_distance[0] - first_tracklet.roi.width - tracklet.roi.width,
+                    center_distance[1] - first_tracklet.roi.height - tracklet.roi.height
+                ]
+                grid_distance = [
+                    int(round(border_distance[0]/avg_width, 0)),
+                    int(round(border_distance[1]/avg_height, 0)) 
+                ]
+                self.add_unit((grid_distance[0], grid_distance[1]), ScaffoldUnit(tracklet.id, bbox[0], bbox[1], width_px, height_px, width_m, height_m))
     
     def remove_all_units(self):
         self.unit_dict = {}
 
-    def compute_average_difference(self, previous_unit_map):
-        x_diffs = []
-        y_diffs = []
-        for id, unit in self.unit_dict.items():
-            if id in previous_unit_map.unit_dict:
-                prev_unit = previous_unit_map.unit_dict[id]
-                x_diff = unit.x - prev_unit.x
-                y_diff = unit.y - prev_unit.y
-                x_diffs.append(x_diff)
-                y_diffs.append(y_diff)
-        avg_x_diff = np.median(x_diffs) if x_diffs else 0
-        avg_y_diff = np.median(y_diffs) if y_diffs else 0
-        return avg_x_diff, avg_y_diff
+    def update_from_unit_map(self, current_unit_map):
+        existing_ids = {final_unit.id: final_grid_distance for final_grid_distance, final_unit in self.unit_dict.items()}
+        grid_distance_offsets = []
+        for current_grid_distance, current_unit in current_unit_map.unit_dict.items():
+            if current_unit.id in existing_ids:
+                grid_distance_offsets.append((
+                    existing_ids[current_unit.id][0] - current_grid_distance[0],
+                    existing_ids[current_unit.id][1] - current_grid_distance[1]
+                ))
+        avg_grid_distance_offset = [
+            np.mean([offset[0] for offset in grid_distance_offsets]),
+            np.mean([offset[1] for offset in grid_distance_offsets])
+        ]
+        from collections import Counter
+        if grid_distance_offsets:
+            most_common_grid_distance_offset = [
+                Counter(offset[0] for offset in grid_distance_offsets).most_common(1)[0][0],
+                Counter(offset[1] for offset in grid_distance_offsets).most_common(1)[0][0]
+            ]
+        else:
+            most_common_grid_distance_offset = [0, 0]  # oder ein anderes Default
+            
+        #TODO if 2 different offset occure with the same amount of fitting ids the newer offset should be chosen
 
-    def update_from_unit_map(self, current_unit_map, total_x_diff, total_y_diff):
-        for id, unit in current_unit_map.unit_dict.items():
-            if id in self.unit_dict:
-                continue # dont need it again
-            left_frame_distance = unit.x
-            right_frame_distance = ai_resolution[0] - (unit.x + unit.width_px)
-            tolerance = 10
-            if (left_frame_distance > tolerance and right_frame_distance > tolerance):
-                translated_unit = ScaffoldUnit(unit.x - total_x_diff, unit.y - total_y_diff, unit.width_px, unit.height_px, unit.width_m, unit.height_m)
-                self.add_unit(id, translated_unit)
+        #delete the entries in final unit map where the grid distance is contradictory
+        for current_grid_distance, current_unit in current_unit_map.unit_dict.items():
+            if current_unit.id in existing_ids:
+                grid_distance_offset = [
+                    existing_ids[current_unit.id][0] - current_grid_distance[0],
+                    existing_ids[current_unit.id][1] - current_grid_distance[1]
+                ]
+                if grid_distance_offset != most_common_grid_distance_offset:
+                    del self.unit_dict[existing_ids[current_unit.id]]
+
+        
+
+        # if (avg_grid_distance_offset[0] != round(avg_grid_distance_offset[0],0)): print("Warning: unregular x offset")
+        # if (avg_grid_distance_offset[1] != round(avg_grid_distance_offset[1],0)): print("Warning: unregular y offset")
+        # print(avg_grid_distance_offset[0], avg_grid_distance_offset[1])
+
+        existing_ids = {final_unit.id: final_grid_distance for final_grid_distance, final_unit in self.unit_dict.items()}
+        for current_grid_distance, current_unit in current_unit_map.unit_dict.items():
+            if current_unit.id not in existing_ids:
+                new_grid_distance = [
+                    current_grid_distance[0] + most_common_grid_distance_offset[0],
+                    current_grid_distance[1] + most_common_grid_distance_offset[1]
+                ]
+                if tuple(new_grid_distance) not in self.unit_dict:
+                    self.add_unit(tuple(new_grid_distance), current_unit)
+
+
+
+    
+
+            # left_frame_distance = unit.x
+            # right_frame_distance = ai_resolution[0] - (unit.x + unit.width_px)
+            # tolerance = 10
+            # if (left_frame_distance > tolerance and right_frame_distance > tolerance):
+            #     translated_unit = ScaffoldUnit(id, unit.x - total_x_diff, unit.y - total_y_diff, unit.width_px, unit.height_px, unit.width_m, unit.height_m)
+            #     self.add_unit(id, translated_unit)
 
 class ScaffoldUnit:
-    def __init__(self, x, y, width_px, height_px, width_m, height_m):
+    def __init__(self, id, x, y, width_px, height_px, width_m, height_m):
+        self.id = id
         self.x = x
         self.y = y
         self.width_px = width_px
         self.height_px = height_px
         self.width_m = width_m
         self.height_m = height_m
+
+    def center_point(self):
+        return (self.x + self.width_px / 2, self.y + self.height_px / 2)
 
     def compute_iou(self, other):
         # Eigene Box
@@ -156,7 +237,6 @@ class ScaffoldUnit:
 
 
 final_unit_map = UnitMap()
-previous_unit_map = UnitMap()
 current_unit_map = UnitMap()
 
 stereo_resolution = (1280, 800)
@@ -370,18 +450,11 @@ with dai.Pipeline() as pipeline:
             if(n_frames_with_detections == 1):
                 current_unit_map.add_units_from_tracking(trackletsData, frame, npDepth)
                 final_unit_map = copy.deepcopy(current_unit_map)
-                previous_unit_map = copy.deepcopy(current_unit_map)
                 current_unit_map.remove_all_units()
             else:
                 current_unit_map.add_units_from_tracking(trackletsData, frame, npDepth)
-                avg_x_diff, avg_y_diff = current_unit_map.compute_average_difference(previous_unit_map)
-                print(f"Average x difference: {avg_x_diff}, Average y difference: {avg_y_diff}")
-                total_x_diff += avg_x_diff
-                total_y_diff += avg_y_diff
-                final_unit_map.update_from_unit_map(current_unit_map, total_x_diff, total_y_diff)
-
-
-                previous_unit_map = copy.deepcopy(current_unit_map)
+                #TODO logic for when no detections are there for a short time (current unit map becomes useless)
+                final_unit_map.update_from_unit_map(current_unit_map)
                 current_unit_map.remove_all_units()
 
         if cv2.waitKey(1) == ord("q"):
