@@ -18,8 +18,8 @@ class UnitMap:
         padding = 20
         min_x = min(unit.x for unit in self.unit_dict.values())
         min_y = min(unit.y for unit in self.unit_dict.values())
-        max_x = max(unit.x + unit.width for unit in self.unit_dict.values())
-        max_y = max(unit.y + unit.height for unit in self.unit_dict.values())
+        max_x = max(unit.x + unit.width_px for unit in self.unit_dict.values())
+        max_y = max(unit.y + unit.height_px for unit in self.unit_dict.values())
         width = int(max_x - min_x + 2 * padding)
         height = int(max_y - min_y + 2 * padding)
         drawn_map = np.zeros((height, width, 3), dtype=np.uint8)
@@ -31,8 +31,8 @@ class UnitMap:
                 int(unit.y - min_y + padding),
             )
             bottom_right = (
-                int(unit.x + unit.width - min_x + padding),
-                int(unit.y + unit.height - min_y + padding),
+                int(unit.x + unit.width_px - min_x + padding),
+                int(unit.y + unit.height_px - min_y + padding),
             )
             cv2.rectangle(drawn_map, top_left, bottom_right, color, 2)
             cv2.putText(
@@ -44,14 +44,37 @@ class UnitMap:
                 color,
                 1,
             )
+            cv2.putText(
+                drawn_map,
+                f"w: {unit.width_m:.2f}mm",
+                (top_left[0] + 5, top_left[1] + 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                color,
+                1,
+            )
+            cv2.putText(
+                drawn_map,
+                f"h: {unit.height_m:.2f}mm",
+                (top_left[0] + 5, top_left[1] + 60),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                color,
+                1,
+            )
 
         cv2.imshow("Unit Map", drawn_map)
-        cv2.waitKey(0)
+        # cv2.waitKey(0)
 
     def add_unit(self, id, unit):
+        for existing_id, existing_unit in list(self.unit_dict.items()):#dict itsself should not be changed in lenght while iterating
+            if unit.compute_iou(existing_unit) >= 0.5:
+                print("deleting because: ", unit.compute_iou(existing_unit))
+                del self.unit_dict[existing_id]                
+
         self.unit_dict[id] = unit
 
-    def add_units_from_tracking(self, trackletsData, frame):
+    def add_units_from_tracking(self, trackletsData, frame, npDepth):
         for tracklet in trackletsData:
             if (tracklet.status == dai.Tracklet.TrackingStatus.REMOVED or tracklet.status == dai.Tracklet.TrackingStatus.LOST):
                 continue
@@ -59,9 +82,12 @@ class UnitMap:
                 frame,
                 (tracklet.roi.x, tracklet.roi.y, tracklet.roi.x + tracklet.roi.width, tracklet.roi.y + tracklet.roi.height),
             )
-            width = bbox[2] - bbox[0]
-            height = bbox[3] - bbox[1]
-            current_unit_map.add_unit(tracklet.id, ScaffoldUnit(bbox[0], bbox[1], width, height)) 
+            width_px = bbox[2] - bbox[0]
+            height_px = bbox[3] - bbox[1]
+            width_m = compute_length((bbox[0], bbox[3]), (bbox[2], bbox[3]), npDepth, intrinsic_parameters)
+            height_m = compute_length((bbox[0], bbox[3]), (bbox[0], bbox[1]), npDepth, intrinsic_parameters)
+            current_unit_map.add_unit(tracklet.id, ScaffoldUnit(bbox[0], bbox[1], width_px, height_px, width_m, height_m))
+            
     
     def remove_all_units(self):
         self.unit_dict = {}
@@ -80,33 +106,59 @@ class UnitMap:
         avg_y_diff = np.median(y_diffs) if y_diffs else 0
         return avg_x_diff, avg_y_diff
 
-    def update_from_map(self, current_unit_map, total_x_diff, total_y_diff):
+    def update_from_unit_map(self, current_unit_map, total_x_diff, total_y_diff):
         for id, unit in current_unit_map.unit_dict.items():
             if id in self.unit_dict:
                 continue # dont need it again
             left_frame_distance = unit.x
-            right_frame_distance = ai_resolution[0] - (unit.x + unit.width)
+            right_frame_distance = ai_resolution[0] - (unit.x + unit.width_px)
             tolerance = 10
             if (left_frame_distance > tolerance and right_frame_distance > tolerance):
-                translated_unit = ScaffoldUnit(unit.x - total_x_diff, unit.y - total_y_diff, unit.width, unit.height)
+                translated_unit = ScaffoldUnit(unit.x - total_x_diff, unit.y - total_y_diff, unit.width_px, unit.height_px, unit.width_m, unit.height_m)
                 self.add_unit(id, translated_unit)
 
 class ScaffoldUnit:
-    def __init__(self, x, y, width, height):
+    def __init__(self, x, y, width_px, height_px, width_m, height_m):
         self.x = x
         self.y = y
-        self.width = width
-        self.height = height
+        self.width_px = width_px
+        self.height_px = height_px
+        self.width_m = width_m
+        self.height_m = height_m
 
-    #def compute_iou(self, other):
+    def compute_iou(self, other):
+        # Eigene Box
+        x1_min = self.x
+        y1_min = self.y
+        x1_max = self.x + self.width_px
+        y1_max = self.y + self.height_px
+        # Andere Box
+        x2_min = other.x
+        y2_min = other.y
+        x2_max = other.x + other.width_px
+        y2_max = other.y + other.height_px
+        # Schnittbereich
+        inter_x_min = max(x1_min, x2_min)
+        inter_y_min = max(y1_min, y2_min)
+        inter_x_max = min(x1_max, x2_max)
+        inter_y_max = min(y1_max, y2_max)
+        inter_w = max(0, inter_x_max - inter_x_min)
+        inter_h = max(0, inter_y_max - inter_y_min)
+        inter_area = inter_w * inter_h
+        # Flächen
+        area_self = self.width_px * self.height_px
+        area_other = other.width_px * other.height_px
+        union = area_self + area_other - inter_area
+        if union == 0:
+            return 0.0
+        return inter_area / union
 
 
 
 final_unit_map = UnitMap()
 previous_unit_map = UnitMap()
 current_unit_map = UnitMap()
-# id = 3
-# unit_map.add_unit(id, ScaffoldUnit(0, 0, 100, 200))
+
 stereo_resolution = (1280, 800)
 ai_resolution = (640, 640)
 
@@ -313,19 +365,20 @@ with dai.Pipeline() as pipeline:
         
         if frame is not None:
             displayFrame("rgb", frame, npDepth)
+            final_unit_map.draw_map()
             #abfragen ob es der erste frame ist
             if(n_frames_with_detections == 1):
-                current_unit_map.add_units_from_tracking(trackletsData, frame)
+                current_unit_map.add_units_from_tracking(trackletsData, frame, npDepth)
                 final_unit_map = copy.deepcopy(current_unit_map)
                 previous_unit_map = copy.deepcopy(current_unit_map)
                 current_unit_map.remove_all_units()
             else:
-                current_unit_map.add_units_from_tracking(trackletsData, frame)
+                current_unit_map.add_units_from_tracking(trackletsData, frame, npDepth)
                 avg_x_diff, avg_y_diff = current_unit_map.compute_average_difference(previous_unit_map)
                 print(f"Average x difference: {avg_x_diff}, Average y difference: {avg_y_diff}")
                 total_x_diff += avg_x_diff
                 total_y_diff += avg_y_diff
-                final_unit_map.update_from_map(current_unit_map, total_x_diff, total_y_diff)
+                final_unit_map.update_from_unit_map(current_unit_map, total_x_diff, total_y_diff)
 
 
                 previous_unit_map = copy.deepcopy(current_unit_map)
