@@ -7,6 +7,8 @@ import numpy as np
 import time
 import copy
 from dataclasses import dataclass
+from sklearn.cluster import KMeans
+
 
 def center_point(tracklet):
     return (tracklet.roi.x + tracklet.roi.width/2, tracklet.roi.y + tracklet.roi.height/2)
@@ -94,8 +96,11 @@ class UnitMap:
 
         self.unit_dict[grid_pos] = unit
 
-    def add_units_from_tracking(self, trackletsData, frame, npDepth):
+
+    def add_units_from_tracking1(self, trackletsData, frame, npDepth):
         first_tracklet = None
+        if (trackletsData is None):
+            return
         avg_width = np.mean([tracklet.roi.width for tracklet in trackletsData])
         avg_height = np.mean([tracklet.roi.height for tracklet in trackletsData])
 
@@ -103,6 +108,16 @@ class UnitMap:
         
             if (tracklet.status == dai.Tracklet.TrackingStatus.REMOVED or tracklet.status == dai.Tracklet.TrackingStatus.LOST):
                 continue
+
+            valid_tracklets = [
+                t for t in trackletsData
+                if t.status not in (
+                    dai.Tracklet.TrackingStatus.REMOVED,
+                    dai.Tracklet.TrackingStatus.LOST
+                )
+            ]
+            if not valid_tracklets:
+                return
             
             bbox = frameNorm(
                 frame,
@@ -117,12 +132,12 @@ class UnitMap:
                 first_tracklet = tracklet
             else:
                 center_distance = [
-                    center_point(first_tracklet)[0] - center_point(tracklet)[0],
-                    center_point(first_tracklet)[1] - center_point(tracklet)[1]
+                    center_point(tracklet)[0] - center_point(first_tracklet)[0],
+                    center_point(tracklet)[1] - center_point(first_tracklet)[1]
                 ]
                 border_distance = [
-                    center_distance[0] - first_tracklet.roi.width - tracklet.roi.width,
-                    center_distance[1] - first_tracklet.roi.height - tracklet.roi.height
+                    center_distance[0] - first_tracklet.roi.width/2 - tracklet.roi.width/2,
+                    center_distance[1] - first_tracklet.roi.height/2 - tracklet.roi.height/2
                 ]
                 grid_distance = [
                     int(round(border_distance[0]/avg_width, 0)),
@@ -130,6 +145,81 @@ class UnitMap:
                 ]
                 self.add_unit((grid_distance[0], grid_distance[1]), ScaffoldUnit(tracklet.id, bbox[0], bbox[1], width_px, height_px, width_m, height_m))
     
+    def add_units_from_tracking(self, trackletsData, frame, npDepth):
+        if trackletsData is None or len(trackletsData) == 0:
+            return
+
+        # Filter valide Tracklets
+        valid_tracklets = [
+            t for t in trackletsData
+            if t.status not in (
+                dai.Tracklet.TrackingStatus.REMOVED,
+                dai.Tracklet.TrackingStatus.LOST
+            )
+        ]
+        if not valid_tracklets:
+            return
+
+        # Mittelpunkte der Tracklets
+        centers = np.array([
+            [
+                tracklet.roi.x + tracklet.roi.width / 2,
+                tracklet.roi.y + tracklet.roi.height / 2
+            ] 
+            for tracklet in valid_tracklets
+        ])
+
+        n_tracklets = len(valid_tracklets)
+        # Anzahl der Cluster: z. B. sqrt(n) für x- und y-Richtung
+        k_x = max(1, int(np.sqrt(n_tracklets)))
+        k_y = max(1, int(np.sqrt(n_tracklets)))
+
+        # K-Means Clustering in x- und y-Richtung
+        kmeans_x = KMeans(n_clusters=k_x, n_init=10, random_state=42).fit(centers[:, 0].reshape(-1, 1))
+        kmeans_y = KMeans(n_clusters=k_y, n_init=10, random_state=42).fit(centers[:, 1].reshape(-1, 1))
+
+        # Cluster-Labels als Gitterkoordinaten
+        grid_coords = list(zip(kmeans_x.labels_, kmeans_y.labels_))
+
+        # Berechne mittlere Breite und Höhe in Pixeln
+        avg_width = np.mean([tracklet.roi.width for tracklet in valid_tracklets])
+        avg_height = np.mean([tracklet.roi.height for tracklet in valid_tracklets])
+
+        # Füge Tracklets mit K-Means Gitter-Keys hinzu
+        for tracklet, (i, j) in zip(valid_tracklets, grid_coords):
+            bbox = frameNorm(
+                frame,
+                (tracklet.roi.x, tracklet.roi.y, tracklet.roi.x + tracklet.roi.width, tracklet.roi.y + tracklet.roi.height),
+            )
+            width_px = bbox[2] - bbox[0]
+            height_px = bbox[3] - bbox[1]
+            width_m = compute_length((bbox[0], bbox[3]), (bbox[2], bbox[3]), npDepth, intrinsic_parameters)
+            height_m = compute_length((bbox[0], bbox[3]), (bbox[0], bbox[1]), npDepth, intrinsic_parameters)
+
+            self.add_unit(
+                (i, j),
+                ScaffoldUnit(tracklet.id, bbox[0], bbox[1], width_px, height_px, width_m, height_m)
+            )
+        # Grid einzeichnen
+        frame_with_grid = self.draw_grid_on_frame(
+            frame,
+            kmeans_x.cluster_centers_.flatten(),
+            kmeans_y.cluster_centers_.flatten()
+        )
+
+        # Optional: anzeigen
+        cv2.imshow("Frame with Grid", frame_with_grid)
+        cv2.waitKey(1)
+
+    def draw_grid_on_frame(self, frame, x_centers, y_centers, color=(0,255,0), thickness=1):
+        x_lines = sorted([int(x*320) for x in x_centers])
+        y_lines = sorted([int(y*320) for y in y_centers])
+        for x in x_lines:
+            cv2.line(frame, (x,0), (x,frame.shape[0]), color, thickness)
+        for y in y_lines:
+            cv2.line(frame, (0,y), (frame.shape[1],y), color, thickness)
+        return frame
+
     def remove_all_units(self):
         self.unit_dict = {}
 
@@ -240,7 +330,7 @@ final_unit_map = UnitMap()
 current_unit_map = UnitMap()
 
 stereo_resolution = (1280, 800)
-ai_resolution = (640, 640)
+ai_resolution = (320, 320)
 
 def frameNorm(frame, bbox):
     normVals = np.full(len(bbox), frame.shape[0])
@@ -287,6 +377,9 @@ def compute_length(pixel1, pixel2, npArray, intrinsic_parameters):
 def displayFrame(name, frame, npArray):
     blue = (255, 0, 0)
     black = (0, 0, 0)
+    scale = 2.0
+    h, w = frame.shape[:2]
+    frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_LINEAR)
     
     for tracklet in trackletsData:
         if (tracklet.status == dai.Tracklet.TrackingStatus.REMOVED or tracklet.status == dai.Tracklet.TrackingStatus.LOST):
@@ -313,28 +406,12 @@ def displayFrame(name, frame, npArray):
             (bbox[0] + 10, bbox[1] + 40),
             cv2.FONT_HERSHEY_TRIPLEX,
             0.5,
-            blue,
-        )
-        cv2.putText(
-            frame,
-            f"tld{median_depth(npArray, (bbox[0], bbox[1]))}", 
-            (bbox[0] + 10, bbox[1] + 60),
-            cv2.FONT_HERSHEY_TRIPLEX,
-            0.5,
             black,
         )
-        cv2.putText(
-            #logic for displaying length of bounding box 
-            frame,
-            f"Length: {compute_length((bbox[0], bbox[1]), (bbox[2], bbox[1]), npArray, intrinsic_parameters)}mm",
-            (bbox[0] + 10, bbox[1] + 80),
-            cv2.FONT_HERSHEY_TRIPLEX,
-            0.5,
-            black,
-        )
+
         cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]), blue, 2)
 
-    # Show the frame
+    # Show the frame (resized for better viewing)
     cv2.imshow(name, frame)
 
 def transform_to_stereo_frame(pixel):
@@ -372,9 +449,9 @@ with dai.Pipeline() as pipeline:
 
         #ai vision
         cameraNode = pipeline.create(dai.node.Camera).build()
-        nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_640x640.rvc2.tar.xz")
+        nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_320x320.rvc2.tar.xz")
         detectionNetwork = pipeline.create(dai.node.DetectionNetwork).build(cameraNode, nn_archive)
-        detectionNetwork.setConfidenceThreshold(0.9)
+        detectionNetwork.setConfidenceThreshold(0.7)
         labelMap = detectionNetwork.getClasses()
 
         #object tracking
@@ -394,9 +471,11 @@ with dai.Pipeline() as pipeline:
 
         frame = None
         detections = []
-        startTime = time.monotonic()
         counter = 0
         n_frames_with_detections = 0
+        last_time = time.monotonic()
+        fps = 0.0
+        alpha = 0.1   # smoothing factor (0.05–0.2 sinnvoll)
 
         maxDisparity = 1
         colorMap = cv2.applyColorMap(np.arange(256, dtype=np.uint8), cv2.COLORMAP_JET)
@@ -406,6 +485,13 @@ with dai.Pipeline() as pipeline:
         total_x_diff, total_y_diff = 0, 0
 
     while pipeline.isRunning():
+        now = time.monotonic()
+        dt = now - last_time
+        last_time = now
+        if dt > 0:
+            instant_fps = 1.0 / dt
+            fps = alpha * instant_fps + (1 - alpha) * fps
+
         disparity = disparityQueue.get()
         depth = depthQueue.get()
         assert isinstance(disparity, dai.ImgFrame)
@@ -425,7 +511,7 @@ with dai.Pipeline() as pipeline:
             frame = inRgb.getCvFrame()
             cv2.putText(
                 frame,
-                "NN fps: {:.2f}".format(counter / (time.monotonic() - startTime)),
+                "NN fps: {:.2f}".format(fps),
                 (2, frame.shape[0] - 4),
                 cv2.FONT_HERSHEY_TRIPLEX,
                 0.4,
@@ -459,5 +545,8 @@ with dai.Pipeline() as pipeline:
 
         if cv2.waitKey(1) == ord("q"):
             pipeline.stop()
-            final_unit_map.draw_map()
             break
+        if cv2.waitKey(1) == ord("c"):
+            final_unit_map.remove_all_units()
+            current_unit_map.remove_all_units()
+
