@@ -17,7 +17,7 @@ class UnitMap:
     def __init__(self):
         self.unit_dict = {}
     
-    def draw_map(self):
+    def draw_map(self, window_name):
         if not self.unit_dict:
             return
 
@@ -85,7 +85,7 @@ class UnitMap:
                 1,
             )
 
-        cv2.imshow("Unit Map", drawn_map)
+        cv2.imshow(window_name, drawn_map)
         # cv2.waitKey(0)
 
     def add_unit(self, grid_pos, unit):
@@ -101,8 +101,14 @@ class UnitMap:
         first_tracklet = None
         if (trackletsData is None):
             return
-        avg_width = np.mean([tracklet.roi.width for tracklet in trackletsData])
-        avg_height = np.mean([tracklet.roi.height for tracklet in trackletsData])
+        widths = [tracklet.roi.width for tracklet in trackletsData]
+        heights = [tracklet.roi.height for tracklet in trackletsData]
+        if widths and heights and not any(np.isnan(widths)) and not any(np.isnan(heights)):
+            avg_width = np.mean(widths)
+            avg_height = np.mean(heights)
+        else:
+            avg_width = 0  # or some default value
+            avg_height = 0
 
         for tracklet in trackletsData:
         
@@ -169,21 +175,41 @@ class UnitMap:
             for tracklet in valid_tracklets
         ])
 
-        n_tracklets = len(valid_tracklets)
-        # Anzahl der Cluster: z. B. sqrt(n) für x- und y-Richtung
-        k_x = max(1, int(np.sqrt(n_tracklets)))
-        k_y = max(1, int(np.sqrt(n_tracklets)))
+        #determine k
+        x_sorted = np.sort(centers[:, 0])
+        y_sorted = np.sort(centers[:, 1])
+
+        differences_x = np.diff(x_sorted)
+        differences_y = np.diff(y_sorted)
+        print(differences_x)
+
+        big_differences_x = np.where(differences_x > np.nanmean(differences_x))[0] if differences_x.size > 0 else np.array([], dtype=int)
+        big_differences_y = np.where(differences_y > np.nanmean(differences_y))[0] if differences_y.size > 0 else np.array([], dtype=int)
+        
+        k_x = max(1, len(big_differences_x)+1)
+        k_y = max(1, len(big_differences_y)+1)
+
+        k_x = min(k_x, len(valid_tracklets))
+        k_y= min(k_y, len(valid_tracklets))
+
 
         # K-Means Clustering in x- und y-Richtung
         kmeans_x = KMeans(n_clusters=k_x, n_init=10, random_state=42).fit(centers[:, 0].reshape(-1, 1))
         kmeans_y = KMeans(n_clusters=k_y, n_init=10, random_state=42).fit(centers[:, 1].reshape(-1, 1))
+        #print(k_x, k_y)
+
+        order_x = np.argsort(kmeans_x.cluster_centers_.flatten())
+        map_x = {old: new for new, old in enumerate(order_x)}
+        labels_x = np.array([map_x[l] for l in kmeans_x.labels_])
+        order_y = np.argsort(kmeans_y.cluster_centers_.flatten())
+        map_y = {old: new for new, old in enumerate(order_y)}
+        labels_y = np.array([map_y[l] for l in kmeans_y.labels_])
 
         # Cluster-Labels als Gitterkoordinaten
-        grid_coords = list(zip(kmeans_x.labels_, kmeans_y.labels_))
-
+        grid_coords = list(zip(labels_x, labels_y))
         # Berechne mittlere Breite und Höhe in Pixeln
-        avg_width = np.mean([tracklet.roi.width for tracklet in valid_tracklets])
-        avg_height = np.mean([tracklet.roi.height for tracklet in valid_tracklets])
+        # avg_width = np.mean([tracklet.roi.width for tracklet in valid_tracklets])
+        # avg_height = np.mean([tracklet.roi.height for tracklet in valid_tracklets])
 
         # Füge Tracklets mit K-Means Gitter-Keys hinzu
         for tracklet, (i, j) in zip(valid_tracklets, grid_coords):
@@ -200,16 +226,19 @@ class UnitMap:
                 (i, j),
                 ScaffoldUnit(tracklet.id, bbox[0], bbox[1], width_px, height_px, width_m, height_m)
             )
-        # Grid einzeichnen
-        frame_with_grid = self.draw_grid_on_frame(
-            frame,
-            kmeans_x.cluster_centers_.flatten(),
-            kmeans_y.cluster_centers_.flatten()
-        )
 
-        # Optional: anzeigen
-        cv2.imshow("Frame with Grid", frame_with_grid)
-        cv2.waitKey(1)
+        self.draw_map("current")
+
+        # Grid einzeichnen
+        # frame_with_grid = self.draw_grid_on_frame(
+        #     frame,
+        #     kmeans_x.cluster_centers_.flatten(),
+        #     kmeans_y.cluster_centers_.flatten()
+        # )
+
+        # # Optional: anzeigen
+        # cv2.imshow("Frame with Grid", frame_with_grid)
+        # cv2.waitKey(1)
 
     def draw_grid_on_frame(self, frame, x_centers, y_centers, color=(0,255,0), thickness=1):
         x_lines = sorted([int(x*320) for x in x_centers])
@@ -232,10 +261,10 @@ class UnitMap:
                     existing_ids[current_unit.id][0] - current_grid_distance[0],
                     existing_ids[current_unit.id][1] - current_grid_distance[1]
                 ))
-        avg_grid_distance_offset = [
-            np.mean([offset[0] for offset in grid_distance_offsets]),
-            np.mean([offset[1] for offset in grid_distance_offsets])
-        ]
+        # avg_grid_distance_offset = [
+        #     np.mean([offset[0] for offset in grid_distance_offsets]),
+        #     np.mean([offset[1] for offset in grid_distance_offsets])
+        # ]
         from collections import Counter
         if grid_distance_offsets:
             most_common_grid_distance_offset = [
@@ -449,15 +478,17 @@ with dai.Pipeline() as pipeline:
 
         #ai vision
         cameraNode = pipeline.create(dai.node.Camera).build()
-        nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_320x320.rvc2.tar.xz")
+        #nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_700finetune39_best.rvc2.tar.xz")
+        # nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_320x320.rvc2.tar.xz")
+        nn_archive = dai.NNArchive("C:\\Users\\AndreasGeisler\\Desktop\\oakctl_test\\my-examples\\scaffold_object_detection2\\yolo11_720finetue116_best.rvc2.tar.xz")
         detectionNetwork = pipeline.create(dai.node.DetectionNetwork).build(cameraNode, nn_archive)
-        detectionNetwork.setConfidenceThreshold(0.7)
         labelMap = detectionNetwork.getClasses()
 
         #object tracking
         objectTracker = pipeline.create(dai.node.ObjectTracker)
-        objectTracker.setTrackerType(dai.TrackerType.ZERO_TERM_IMAGELESS)
+        objectTracker.setTrackerType(dai.TrackerType.SHORT_TERM_IMAGELESS)
         objectTracker.setTrackerIdAssignmentPolicy(dai.TrackerIdAssignmentPolicy.UNIQUE_ID)
+        objectTracker.setTrackerThreshold(0.7)
         preview = objectTracker.passthroughTrackerFrame.createOutputQueue()
         tracklets = objectTracker.out.createOutputQueue()
         detectionNetwork.passthrough.link(objectTracker.inputTrackerFrame)
@@ -531,7 +562,7 @@ with dai.Pipeline() as pipeline:
         
         if frame is not None:
             displayFrame("rgb", frame, npDepth)
-            final_unit_map.draw_map()
+            final_unit_map.draw_map("final")
             #abfragen ob es der erste frame ist
             if(n_frames_with_detections == 1):
                 current_unit_map.add_units_from_tracking(trackletsData, frame, npDepth)
